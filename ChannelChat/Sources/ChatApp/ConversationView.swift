@@ -4,40 +4,68 @@ struct ConversationView: View {
     @Bindable var model: ChatModel
     @Bindable var chat: ChannelState
     let wide: Bool
+    @State private var queuedByUser: UUID?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.demoControls) private var demoControls
+
+    private struct ScrollEnd: Equatable {
+        let visible: Bool
+        let height: CGFloat
+    }
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
-                    if chat.loading { ProgressView("messages.loading").frame(maxWidth: .infinity) }
+                    if chat.loading && !chat.loaded { ProgressView("messages.loading").frame(maxWidth: .infinity) }
                     if chat.loaded && chat.hasOlder {
                         Button("messages.older") { Task { await model.loadMessages(channel: chat.name, older: true) } }
                             .buttonStyle(.bordered).disabled(chat.loading).frame(maxWidth: .infinity)
                             .accessibilityIdentifier("older")
                     }
-                    if let error = chat.error {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Label(LocalizedStringKey(error.localizationKey), systemImage: "exclamationmark.circle")
-                                .foregroundStyle(.red)
-                            Button("retry") { Task { await model.loadMessages(channel: chat.name, older: false) } }
-                                .disabled(chat.loading)
-                        }
-                        .padding().frame(maxWidth: .infinity, alignment: .leading)
-                        .background(.red.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+                    if !chat.loaded && (!model.hasNetworkPath || chat.error != nil) {
+                        ContentUnavailableView("chat.uncached", systemImage: "tray")
                     }
-                    if chat.loaded && chat.rows.isEmpty {
+                    if chat.loaded && chat.messages.isEmpty {
                         ContentUnavailableView("messages.empty", systemImage: "bubble.left")
                     }
                     ForEach(chat.rows) { row in
                         MessageBubble(model: model, channel: chat.name, row: row)
-                            .id(row.id).accessibilityIdentifier("message_" + row.id)
+                            .id(row.id)
                     }
+                    Color.clear.frame(height: 1).id("conversationEnd").accessibilityHidden(true)
                 }
                 .scrollTargetLayout()
                 .padding(16)
             }
-            .defaultScrollAnchor(.bottom)
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .onScrollGeometryChange(for: ScrollEnd.self) { geometry in
+                ScrollEnd(visible: geometry.visibleRect.maxY >= geometry.contentSize.height - 4,
+                          height: geometry.contentSize.height)
+            } action: { _, end in
+                chat.atEnd = end.visible
+                if end.visible { model.reachedEnd(channel: chat.name) }
+            }
+            .onChange(of: model.active) { _, active in
+                if active && chat.atEnd { model.reachedEnd(channel: chat.name) }
+            }
+            .onChange(of: model.photo) { _, photo in
+                if photo == nil && chat.atEnd { model.reachedEnd(channel: chat.name) }
+            }
+            .onChange(of: model.unread(chat.name)) { _, count in
+                guard count > 0, chat.atEnd else { return }
+                // A short conversation can fit without changing the scroll offset.
+                proxy.scrollTo("conversationEnd", anchor: .bottom)
+                model.reachedEnd(channel: chat.name)
+            }
+            .onChange(of: chat.loaded, initial: true) { _, loaded in
+                if loaded && chat.scrollAnchor == nil {
+                    proxy.scrollTo("conversationEnd", anchor: .bottom)
+                }
+            }
+            .onChange(of: queuedByUser) { _, id in
+                if id != nil { proxy.scrollTo("conversationEnd", anchor: .bottom) }
+            }
             .scrollPosition(id: Binding(get: { chat.scrollAnchor }, set: { if let value = $0 { chat.scrollAnchor = value } }), anchor: .top)
             .onChange(of: chat.historyRevision) { _, _ in
                 if let anchor = chat.historyAnchor {
@@ -48,8 +76,57 @@ struct ConversationView: View {
             .refreshable { await model.loadMessages(channel: chat.name, older: false) }
             .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle(chat.name).navigationBarTitleDisplayMode(.inline)
-            .safeAreaInset(edge: .bottom, spacing: 0) { composer }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if let error = chat.error ?? (model.hasNetworkPath ? nil : .offline) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label(LocalizedStringKey(error.localizationKey), systemImage: "wifi.exclamationmark")
+                            if chat.loaded { Text("cache.saved").font(.caption).foregroundStyle(.secondary) }
+                        }
+                        Spacer(minLength: 8)
+                        Button("retry") { Task { await model.loadMessages(channel: chat.name, older: false) } }
+                            .disabled(chat.loading)
+                    }
+                    .font(.subheadline)
+                    .padding(12)
+                    .background(.bar)
+                }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 0) {
+                    if model.unread(chat.name) > 0 && !chat.atEnd {
+                        Button("messages.new") {
+                            withAnimation { proxy.scrollTo("conversationEnd", anchor: .bottom) }
+                        }
+                        .buttonStyle(.borderedProminent).padding(6)
+                        .accessibilityIdentifier("jumpToNew")
+                    }
+                    composer
+                }
+            }
             .toolbar {
+                if let demoControls {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            Task {
+                                await demoControls.addMessage(chat.name, model.session?.username ?? "")
+                                await model.loadMessages(channel: chat.name, older: false)
+                            }
+                        } label: { Image(systemName: "text.bubble") }
+                        .accessibilityLabel(Text("demo.inject \(chat.name)"))
+                        .accessibilityIdentifier("demoIncoming")
+                        .disabled(!model.hasNetworkPath || !chat.loaded || chat.loading)
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        model.setMuted(!model.isMuted(chat.name), channel: chat.name)
+                    } label: {
+                        Image(systemName: model.isMuted(chat.name) ? "bell.slash" : "bell")
+                    }
+                    .accessibilityLabel(Text(model.isMuted(chat.name) ? "notifications.unmute" : "notifications.mute"))
+                    .accessibilityIdentifier("muteChannel")
+                }
                 if wide {
                     ToolbarItem(placement: .topBarLeading) {
                         Button { model.select(nil) } label: { Image(systemName: "chevron.left") }
@@ -77,12 +154,12 @@ struct ConversationView: View {
                     .lineLimit(1...(dynamicTypeSize.isAccessibilitySize ? 3 : 6)).padding(12)
                     .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
                     .accessibilityIdentifier("draft")
-                Button { model.sendDraft(channel: chat.name) } label: {
-                    Image(systemName: chat.sending ? "ellipsis" : "arrow.up")
+                Button { queuedByUser = model.sendDraft(channel: chat.name) } label: {
+                    Image(systemName: model.online ? "arrow.up" : "tray.and.arrow.down")
                         .font(.title3.bold()).padding(13)
                         .foregroundStyle(.white).background(.indigo, in: Circle())
                 }
-                .disabled(chat.sending || chat.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(chat.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .accessibilityLabel(Text("send.title")).accessibilityIdentifier("send")
             }
         }
@@ -95,6 +172,8 @@ private struct MessageBubble: View {
     @Bindable var model: ChatModel
     let channel: String
     let row: ChatRow
+    @State private var editing = false
+    @State private var editedText = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -122,11 +201,9 @@ private struct MessageBubble: View {
             if let delivery = row.delivery {
                 Text(LocalizedStringKey("delivery." + delivery.rawValue))
                     .font(.caption).foregroundStyle(delivery == .unconfirmed ? .orange : .secondary)
-                if delivery == .unconfirmed, let id = row.outgoingID {
-                    ViewThatFits(in: .horizontal) {
-                        HStack { retryActions(id) }
-                        VStack(alignment: .leading) { retryActions(id) }
-                    }
+                if delivery == .unconfirmed { Text("send.checkHistory").font(.caption).foregroundStyle(.secondary) }
+                if let id = row.outgoingID, delivery != .sending {
+                    VStack(alignment: .leading) { queueActions(id, delivery: delivery) }
                 }
             }
         }
@@ -134,10 +211,41 @@ private struct MessageBubble: View {
         .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 18))
     }
 
-    @ViewBuilder private func retryActions(_ id: UUID) -> some View {
-        Button("send.retry") { model.requestRetry(channel: channel, id: id) }
-            .buttonStyle(.bordered).disabled(model.state(for: channel).sending)
-        Button("send.restore") { model.returnToEditor(channel: channel, id: id) }
+    @ViewBuilder private func queueActions(_ id: UUID, delivery: DeliveryStatus) -> some View {
+        if delivery == .queued {
+            Button("queue.edit") {
+                if case .text(let text) = row.content { editedText = text }
+                editing = true
+            }
             .buttonStyle(.bordered)
+            .accessibilityIdentifier("editQueued")
+            .sheet(isPresented: $editing) {
+                NavigationStack {
+                    Form {
+                        TextField("message.placeholder", text: $editedText, axis: .vertical)
+                            .accessibilityIdentifier("queuedEditText")
+                    }
+                    .navigationTitle("queue.edit")
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) { Button("cancel") { editing = false } }
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("queue.save") {
+                                model.editQueued(channel: channel, id: id, text: editedText)
+                                editing = false
+                            }
+                            .disabled(editedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+                }
+            }
+        } else {
+            Button("send.retry") { model.requestRetry(channel: channel, id: id) }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("retryOutgoing")
+        }
+        Button(delivery == .queued ? "queue.cancel" : "queue.remove", role: .destructive) {
+            model.removeOutgoing(channel: channel, id: id)
+        }
+        .buttonStyle(.bordered)
     }
 }

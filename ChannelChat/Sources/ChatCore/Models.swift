@@ -54,26 +54,28 @@ public struct ServerMessage: Codable, Identifiable, Equatable, Sendable {
 }
 
 public enum ChatFailure: String, Error, Equatable, Sendable {
-    case credentials, connection, service, unauthorized, invalidResponse, storage, cancelled
+    case credentials, offline, connection, service, unauthorized, invalidResponse, storage, cancelled
     public var localizationKey: String { "error." + rawValue }
     public static func classify(_ error: any Error) -> ChatFailure {
         if let error = error as? ChatFailure { return error }
         if let error = error as? URLError, error.code == .cancelled { return .cancelled }
-        if error is URLError { return .connection }
+        if let error = error as? URLError {
+            return error.code == .notConnectedToInternet ? .offline : .connection
+        }
         if error is CancellationError { return .cancelled }
         return .invalidResponse
     }
 }
 
-public enum DeliveryStatus: String, Codable, Sendable { case sending, sent, unconfirmed }
+public enum DeliveryStatus: String, Codable, Sendable { case queued, sending, sent, unconfirmed }
 
 public struct OutgoingMessage: Identifiable, Codable, Sendable {
     public let id: UUID
-    public let text: String
+    public var text: String
     public let date: Date
     public var status: DeliveryStatus
     public var serverID: String?
-    public init(text: String) { id = UUID(); self.text = text; date = Date(); status = .sending }
+    public init(text: String) { id = UUID(); self.text = text; date = Date(); status = .queued }
 }
 
 public struct ChatRow: Identifiable, Equatable {
@@ -119,4 +121,14 @@ public protocol ChatAPI: Sendable {
     func remove(user: String) throws
     func loadOutgoing(user: String) throws -> [String: [OutgoingMessage]]
     func saveOutgoing(_ messages: [String: [OutgoingMessage]], user: String) throws
+}
+
+public struct ChannelAlert: Codable, Equatable, Sendable {
+    public let account: String
+    public let channel: String
+
+    public init(account: String, channel: String) {
+        self.account = account
+        self.channel = channel
+    }
 }
