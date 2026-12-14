@@ -73,7 +73,7 @@ final class HTTPChatAPITests: XCTestCase {
     func testConnectionErrorIsClassified() async {
         StubProtocol.state.set { _ in throw URLError(.notConnectedToInternet) }
         do { _ = try await api().channels(session: session); XCTFail() }
-        catch { XCTAssertEqual(error as? ChatFailure, .connection) }
+        catch { XCTAssertEqual(error as? ChatFailure, .offline) }
     }
     func testSendResponseBindsServerIdentifier() async throws {
         StubProtocol.state.set { request in

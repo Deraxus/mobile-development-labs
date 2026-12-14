@@ -12,6 +12,8 @@ import XCTest
 private actor TestAPI: ChatAPI {
     var failure: ChatFailure?
     var failSend = false
+    var failuresByChannel: [String: ChatFailure] = [:]
+    var sendOrder: [String] = []
     var delay: Duration = .milliseconds(20)
     var sendCalls = 0
     var messageCalls = 0
@@ -21,6 +23,10 @@ private actor TestAPI: ChatAPI {
     var delivered: [ServerMessage] = []
     func configure(failure: ChatFailure? = nil, failSend: Bool = false, delay: Duration = .milliseconds(20)) {
         self.failure = failure; self.failSend = failSend; self.delay = delay
+    }
+    func sendFailure(_ error: ChatFailure?, channel: String) { failuresByChannel[channel] = error }
+    func inject(channel: String, id: Int, from: String = "student") {
+        delivered.append(ServerMessage(id: String(id), from: from, to: channel, data: .text("New \(id)"), time: Double(id)))
     }
     func counts() -> (send: Int, messages: Int, login: Int, channels: Int, images: Int) {
         (sendCalls, messageCalls, loginCalls, channelCalls, imageCalls)
@@ -50,10 +56,13 @@ private actor TestAPI: ChatAPI {
     }
     func send(text: String, channel: String, session: ChatSession) async throws -> String {
         sendCalls += 1
+        let sequence = sendCalls
+        sendOrder.append(channel + ":" + text)
         try await Task.sleep(for: delay)
+        if let failure = failuresByChannel[channel] { throw failure }
         if let failure { throw failure }
         if failSend { throw ChatFailure.connection }
-        let id = String(1000 + sendCalls)
+        let id = String(1000 + sequence)
         delivered.append(ServerMessage(id: id, from: session.username, to: channel, data: .text(text), time: Date().timeIntervalSince1970))
         return id
     }
@@ -72,8 +81,12 @@ final class ChatModelTests: XCTestCase {
         let storage = FileDraftStorage(directory: directory)
         let vault = MemoryVault()
         let api = TestAPI()
-        return (ChatModel(api: api, vault: vault, drafts: storage), api, vault, storage, directory)
+        return (ChatModel(api: api, vault: vault, drafts: storage, archive: archive(directory)), api, vault, storage, directory)
     }
+    @MainActor private func archive(_ directory: URL) -> ChatArchive {
+        ChatArchive(directory: directory.appendingPathComponent("Archive"))
+    }
+
     @MainActor private func waitUntil(_ predicate: () -> Bool) async {
         for _ in 0..<300 {
             if predicate() { return }
@@ -85,9 +98,9 @@ final class ChatModelTests: XCTestCase {
     @MainActor func testRestoresSessionAndDoesNotRepeatChannelLoading() async {
         let (model, api, _, _, _) = make()
         XCTAssertEqual(model.session?.username, "alice")
-        model.start(); model.start()
-        await waitUntil { model.channelsLoaded }
-        model.start()
+        async let refresh: Void = model.refreshChannels()
+        async let duplicate: Void = model.refreshChannels()
+        _ = await (refresh, duplicate)
         let calls = await api.counts()
         XCTAssertEqual(calls.channels, 1)
         XCTAssertEqual(model.channels, ["a@channel", "b@channel"])
@@ -166,7 +179,7 @@ final class ChatModelTests: XCTestCase {
         model.sendDraft(channel: "a")
         model.setDraft("hello", channel: "a")
         model.sendDraft(channel: "a"); model.sendDraft(channel: "a")
-        await waitUntil { model.state(for: "a").outgoing.first?.status == .sent }
+        await waitUntil { !model.state(for: "a").messages.isEmpty && model.state(for: "a").outgoing.isEmpty }
         let counts = await api.counts()
         XCTAssertEqual(counts.send, 1)
         XCTAssertEqual(model.state(for: "a").draft, "")
@@ -178,63 +191,72 @@ final class ChatModelTests: XCTestCase {
         model.setDraft("old text", channel: "a")
         model.sendDraft(channel: "a")
         model.setDraft("new text", channel: "a")
-        await waitUntil { model.state(for: "a").outgoing.first?.status == .sent }
+        await waitUntil { !model.state(for: "a").messages.isEmpty && model.state(for: "a").outgoing.isEmpty }
         XCTAssertEqual(model.state(for: "a").draft, "new text")
     }
 
-    @MainActor func testUnconfirmedSendNeedsManualConfirmationAndKeepsLocalID() async {
+    @MainActor func testUnconfirmedHeadBlocksOnlyItsChannelAndRetryKeepsQueueIdentity() async {
         let (model, api, _, _, _) = make()
-        await api.configure(failSend: true)
-        model.setDraft("keep me", channel: "a")
-        model.sendDraft(channel: "a")
-        await waitUntil { model.state(for: "a").outgoing.first?.status == .unconfirmed }
-        let id = model.state(for: "a").outgoing[0].id
-        XCTAssertEqual(model.state(for: "a").draft, "keep me")
-        model.sendDraft(channel: "a")
-        XCTAssertNotNil(model.retryRequest)
-        let before = await api.counts()
-        XCTAssertEqual(before.send, 1)
-        await api.configure()
+        await api.sendFailure(.service, channel: "a@channel")
+        model.setDraft("first", channel: "a@channel"); model.sendDraft(channel: "a@channel")
+        model.setDraft("second", channel: "a@channel"); model.sendDraft(channel: "a@channel")
+        model.setDraft("other", channel: "b@channel"); model.sendDraft(channel: "b@channel")
+        let first = model.state(for: "a@channel").outgoing[0].id
+        await waitUntil { model.state(for: "a@channel").outgoing.first?.status == .unconfirmed &&
+                          model.state(for: "b@channel").outgoing.isEmpty }
+        let before = await api.sendOrder
+        XCTAssertEqual(before, ["a@channel:first", "b@channel:other"])
+        model.requestRetry(channel: "a@channel", id: first)
+        XCTAssertEqual(model.retryRequest?.outgoingID, first)
+        await api.sendFailure(nil, channel: "a@channel")
         model.confirmRetry()
-        await waitUntil { model.state(for: "a").outgoing.first?.status == .sent }
-        XCTAssertEqual(model.state(for: "a").outgoing.count, 1)
-        XCTAssertEqual(model.state(for: "a").outgoing[0].id, id)
-        let after = await api.counts()
-        XCTAssertEqual(after.send, 2)
+        XCTAssertEqual(model.state(for: "a@channel").outgoing.first?.id, first)
+        await waitUntil { model.state(for: "a@channel").outgoing.isEmpty }
+        let after = await api.sendOrder
+        XCTAssertEqual(after, before + ["a@channel:first", "a@channel:second"])
     }
 
     @MainActor func testConfirmedSendDoesNotDuplicateWhenHistoryRefreshes() async {
         let (model, _, _, _, _) = make()
         model.setDraft("hello", channel: "a")
         model.sendDraft(channel: "a")
-        await waitUntil { model.state(for: "a").outgoing.first?.status == .sent }
+        await waitUntil { !model.state(for: "a").messages.isEmpty && model.state(for: "a").outgoing.isEmpty }
         await model.loadMessages(channel: "a", older: false)
         let rows = model.state(for: "a").rows.filter { $0.content == .text("hello") }
         XCTAssertEqual(rows.count, 1)
-        XCTAssertEqual(rows.first?.delivery, .sent)
+        XCTAssertNil(rows.first?.delivery)
     }
 
     @MainActor func testUnconfirmedMessageAlsoSurvivesRestart() async {
-        let (model, api, vault, storage, _) = make()
+        let (model, api, vault, storage, directory) = make()
         await api.configure(failSend: true)
         model.setDraft("old", channel: "a")
         model.sendDraft(channel: "a")
         await waitUntil { model.state(for: "a").outgoing.first?.status == .unconfirmed }
         model.setDraft("new", channel: "a")
-        let restored = ChatModel(api: api, vault: vault, drafts: storage)
+        let restored = ChatModel(api: api, vault: vault, drafts: storage, archive: archive(directory))
         XCTAssertEqual(restored.state(for: "a").draft, "new")
         XCTAssertEqual(restored.state(for: "a").outgoing.first?.text, "old")
         XCTAssertEqual(restored.state(for: "a").outgoing.first?.status, .unconfirmed)
     }
 
-    @MainActor func testReturnToEditorPreservesExistingText() async {
-        let (model, api, _, _, _) = make()
-        await api.configure(failSend: true)
-        model.setDraft("old", channel: "a"); model.sendDraft(channel: "a")
-        await waitUntil { model.state(for: "a").outgoing.first?.status == .unconfirmed }
-        model.setDraft("new", channel: "a")
-        model.returnToEditor(channel: "a", id: model.state(for: "a").outgoing[0].id)
-        XCTAssertEqual(model.state(for: "a").draft, "new\n\nold")
+    @MainActor func testOfflineQueueCanBeEditedCancelledAndResumedAfterRelaunch() async {
+        let (model, api, vault, storage, directory) = make()
+        model.setNetworkPath(false)
+        model.setDraft("first", channel: "a@channel"); model.sendDraft(channel: "a@channel")
+        model.setDraft("cancel this", channel: "a@channel"); model.sendDraft(channel: "a@channel")
+        let chat = model.state(for: "a@channel")
+        XCTAssertEqual(chat.outgoing.map(\.status), [.queued, .queued])
+        model.editQueued(channel: chat.name, id: chat.outgoing[0].id, text: "edited")
+        model.removeOutgoing(channel: chat.name, id: chat.outgoing[1].id)
+        let before = await api.sendOrder
+        XCTAssertTrue(before.isEmpty)
+        let restored = ChatModel(api: api, vault: vault, drafts: storage, archive: archive(directory))
+        XCTAssertEqual(restored.state(for: chat.name).outgoing.first?.text, "edited")
+        await restored.sync()
+        await waitUntil { restored.state(for: chat.name).outgoing.isEmpty }
+        let after = await api.sendOrder
+        XCTAssertEqual(after, ["a@channel:edited"])
     }
 
     @MainActor func testLateChannelResponseCannotReplaceCurrentChat() async {
@@ -273,7 +295,7 @@ final class ChatModelTests: XCTestCase {
         let (model, api, _, _, _) = make()
         model.select("a")
         await waitUntil { model.state(for: "a").loaded }
-        model.select("a"); model.ensureMessages("a")
+        model.select("a")
         model.loadImage(path: "p", full: true)
         await waitUntil { if case .loaded = model.images["full/p"] { return true }; return false }
         model.loadImage(path: "p", full: true)
@@ -284,9 +306,105 @@ final class ChatModelTests: XCTestCase {
 
     @MainActor func testInterruptedSendRestoresAsUnconfirmed() throws {
         let (_, _, _, storage, _) = make()
-        try storage.saveOutgoing(["a": [OutgoingMessage(text: "interrupted")]], user: "alice")
+        var interrupted = OutgoingMessage(text: "interrupted")
+        interrupted.status = .sending
+        try storage.saveOutgoing(["a": [interrupted]], user: "alice")
         let restored = try storage.loadOutgoing(user: "alice")
         XCTAssertEqual(restored["a"]?.first?.status, .unconfirmed)
+    }
+
+    @MainActor func testArchiveKeepsCacheUnreadAndMuteAcrossRelaunch() async {
+        let (model, api, vault, storage, directory) = make()
+        let channel = "a@channel"
+        await model.refreshChannels()
+        model.setNotifications(true)
+        var alerts: [Int] = []
+        model.notify = { _, count in alerts.append(count) }
+        await model.loadMessages(channel: channel, older: false)
+        XCTAssertTrue(alerts.isEmpty)
+        await api.inject(channel: channel, id: 56)
+        await api.inject(channel: channel, id: 57)
+        await api.inject(channel: channel, id: 58, from: "alice")
+        await model.loadMessages(channel: channel, older: false)
+        XCTAssertEqual(alerts, [2])
+        XCTAssertEqual(model.unread(channel), 2)
+        model.setMuted(true, channel: channel)
+        await api.inject(channel: channel, id: 59)
+        await model.loadMessages(channel: channel, older: false)
+        await model.loadMessages(channel: channel, older: true)
+        XCTAssertEqual(model.unread(channel), 3)
+        XCTAssertEqual(alerts, [2])
+        let restored = ChatModel(api: api, vault: vault, drafts: storage, archive: archive(directory))
+        restored.notify = { _, count in alerts.append(count) }
+        restored.setNetworkPath(false)
+        XCTAssertTrue(restored.channels.contains(channel))
+        XCTAssertEqual(restored.state(for: channel).messages.last?.id, "59")
+        XCTAssertEqual(restored.unread(channel), 3)
+        XCTAssertTrue(restored.isMuted(channel))
+        await restored.loadMessages(channel: channel, older: false)
+        XCTAssertEqual(restored.state(for: channel).error, .offline)
+        XCTAssertTrue(restored.state(for: channel).loaded)
+        restored.setNetworkPath(true)
+        await restored.loadMessages(channel: channel, older: false)
+        XCTAssertEqual(restored.unread(channel), 3)
+        XCTAssertEqual(alerts, [2])
+        restored.select(channel)
+        restored.reachedEnd(channel: channel)
+        XCTAssertEqual(restored.unread(channel), 0)
+    }
+
+    @MainActor func testUnauthorizedSendWaitsForSameAccountAndAlertOpensAfterLogin() async {
+        let (model, api, _, _, _) = make()
+        let channel = "a@channel"
+        await model.loadMessages(channel: channel, older: false)
+        await api.sendFailure(.unauthorized, channel: channel)
+        model.setDraft("keep", channel: channel)
+        model.sendDraft(channel: channel)
+        await waitUntil { model.session == nil }
+        XCTAssertFalse(model.state(for: channel).loaded)
+        model.pendingAlert = ChannelAlert(account: "alice", channel: channel)
+        await model.login(username: "bob", password: "correct")
+        XCTAssertNil(model.selectedChannel)
+        XCTAssertTrue(model.state(for: channel).outgoing.isEmpty)
+        model.logout()
+        await api.sendFailure(nil, channel: channel)
+        await model.login(username: "alice", password: "correct")
+        XCTAssertEqual(model.selectedChannel, channel)
+        XCTAssertNil(model.pendingAlert)
+        XCTAssertTrue(model.state(for: channel).loaded)
+        await waitUntil { model.state(for: channel).outgoing.isEmpty }
+        XCTAssertTrue(model.state(for: channel).messages.contains { $0.data == .text("keep") })
+    }
+
+    @MainActor func testInterruptedRequestOnDiskIsNeverRepeatedAutomatically() async throws {
+        let (_, api, vault, storage, directory) = make()
+        var pending = OutgoingMessage(text: "unknown")
+        pending.status = .sending
+        let disk = archive(directory)
+        try disk.save(AccountArchive(outgoing: ["a@channel": [pending]]), user: "alice")
+        let model = ChatModel(api: api, vault: vault, drafts: storage, archive: disk)
+        XCTAssertEqual(model.state(for: "a@channel").outgoing.first?.status, .unconfirmed)
+        await model.sync()
+        let calls = await api.counts()
+        XCTAssertEqual(calls.send, 0)
+    }
+
+    @MainActor func testImageAndHistoryLimitsKeepNewestData() throws {
+        let (_, _, _, _, directory) = make()
+        let disk = archive(directory)
+        let history = (1...240).map { ServerMessage(id: String($0), from: "a", to: "chan", data: .text("hi"), time: Double($0)) }
+        try disk.save(AccountArchive(chats: ["chan": SavedChannel(history: history, hasOlder: false, latestID: "240", unread: 2)]), user: "alice")
+        let cached = try XCTUnwrap(disk.load(user: "alice")?.chats["chan"])
+        XCTAssertEqual(cached.history?.count, 200)
+        XCTAssertEqual(cached.history?.first?.id, "41")
+        XCTAssertTrue(cached.hasOlder)
+        XCTAssertEqual(cached.unread, 2)
+        let bytes = Data(repeating: 1, count: ChatArchive.imageBudget / 2 + 1)
+        try disk.saveImage(bytes, user: "alice", key: "thumb/first")
+        try disk.saveImage(bytes, user: "alice", key: "thumb/second")
+        XCTAssertNil(disk.image(user: "alice", key: "thumb/first"))
+        XCTAssertEqual(disk.image(user: "alice", key: "thumb/second")?.count, bytes.count)
+        XCTAssertNil(disk.image(user: "bob", key: "thumb/second"))
     }
 
     func testServerModelsDecodeNumericAndStringIdentifiers() throws {

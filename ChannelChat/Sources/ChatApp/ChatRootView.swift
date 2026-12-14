@@ -38,22 +38,18 @@ struct ChatRootView: View {
                 landscape = geometry.size.width > geometry.size.height
             }
         }
-        .onAppear { model.start() }
         .fullScreenCover(item: $model.photo) { selection in
             PhotoView(model: model, selection: selection)
         }
-        .confirmationDialog("send.retry.title", isPresented: Binding(get: { model.retryRequest != nil },
-                                                                   set: { if !$0 { model.retryRequest = nil } }),
-                            titleVisibility: .visible, presenting: model.retryRequest) { request in
-            Button("send.retry.confirm") { model.confirmRetry(request) }
-            Button("cancel", role: .cancel) { model.retryRequest = nil }
-        } message: { _ in Text("send.retry.warning") }
+
     }
 }
 
 struct ChannelListView: View {
     @Bindable var model: ChatModel
     @Environment(\.demoMode) private var demoMode
+    @Environment(\.demoControls) private var demoControls
+    @State private var permissionDenied = false
 
     var body: some View {
         List {
@@ -63,7 +59,8 @@ struct ChannelListView: View {
                 Section {
                     Label(LocalizedStringKey(error.localizationKey), systemImage: "wifi.exclamationmark")
                         .foregroundStyle(.red)
-                    Button("retry") { Task { await model.refreshChannels() } }
+                    if model.channelsLoaded { Text("cache.saved").font(.caption).foregroundStyle(.secondary) }
+                    Button("retry") { Task { await model.sync() } }
                 }
             }
             if model.channelsLoading && model.channels.isEmpty {
@@ -77,14 +74,30 @@ struct ChannelListView: View {
                         Image(systemName: "number.circle.fill").font(.title2).foregroundStyle(.indigo)
                         VStack(alignment: .leading, spacing: 4) {
                             Text(channel).foregroundStyle(.primary)
-                            if let state = model.states[channel], !state.draft.isEmpty {
+                            if model.hasDraft(channel) {
                                 Text("draft.label").font(.caption).foregroundStyle(.orange)
                             }
                         }
                         Spacer(minLength: 0)
+                        if model.isMuted(channel) {
+                            Image(systemName: "bell.slash").foregroundStyle(.secondary)
+                                .accessibilityLabel(Text("notifications.muted"))
+                        }
+                        if model.unread(channel) > 0 {
+                            Text(model.unread(channel), format: .number)
+                                .font(.caption.bold()).padding(.horizontal, 8).padding(.vertical, 4)
+                                .foregroundStyle(.white).background(.indigo, in: Capsule())
+                                .accessibilityLabel(Text("unread.count \(model.unread(channel))"))
+                                .accessibilityIdentifier("unread_" + channel)
+                        }
                         if model.selectedChannel == channel { Image(systemName: "checkmark").foregroundStyle(.indigo) }
                     }
                     .padding(.vertical, 5)
+                }
+                .contextMenu {
+                    Button(model.isMuted(channel) ? "notifications.unmute" : "notifications.mute") {
+                        model.setMuted(!model.isMuted(channel), channel: channel)
+                    }
                 }
                 .listRowBackground(model.selectedChannel == channel ? Color.indigo.opacity(0.08) : Color(uiColor: .secondarySystemGroupedBackground))
                 .accessibilityIdentifier("channel_" + channel)
@@ -92,15 +105,60 @@ struct ChannelListView: View {
             }
         }
         .navigationTitle("channels.title")
-        .refreshable { await model.refreshChannels() }
+        .refreshable { await model.sync() }
+        .alert("notifications.denied", isPresented: $permissionDenied) {
+            Button("notifications.settings") {
+                if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+            }
+            Button("close", role: .cancel) {}
+        } message: { Text("notifications.denied.help") }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button("logout") { model.logout() }.accessibilityIdentifier("logout")
             }
             ToolbarItem(placement: .topBarLeading) {
-                Button { Task { await model.refreshChannels() } } label: { Image(systemName: "arrow.clockwise") }
-                    .accessibilityLabel(Text("channels.refresh"))
-                    .disabled(model.channelsLoading)
+                Menu {
+                    Button { Task { await model.sync() } } label: {
+                        Label("channels.refresh", systemImage: "arrow.clockwise")
+                    }
+                    Button {
+                        guard let account = model.session?.username else { return }
+                        if model.notificationsEnabled {
+                            model.setNotifications(false)
+                        } else {
+                            Task {
+                                let granted = await ChatNotifications.requestPermission()
+                                guard model.session?.username == account else { return }
+                                model.setNotifications(granted)
+                                permissionDenied = !granted
+                            }
+                        }
+                    } label: {
+                        Label(LocalizedStringKey(model.notificationsEnabled ? "notifications.disable" : "notifications.enable"),
+                              systemImage: model.notificationsEnabled ? "bell.slash" : "bell")
+                    }
+                    .accessibilityIdentifier("toggleNotifications")
+                    if let demoControls {
+                        Button(model.hasNetworkPath ? "demo.disconnect" : "demo.connect") {
+                            model.setNetworkPath(!model.hasNetworkPath)
+                        }
+                        .accessibilityIdentifier("demoNetwork")
+                        ForEach(model.channels, id: \.self) { channel in
+                            Button {
+                                Task {
+                                    await demoControls.addMessage(channel, model.session?.username ?? "")
+                                    await model.loadMessages(channel: channel, older: false)
+                                }
+                            } label: { Text("demo.inject \(channel)") }
+                            .disabled(!model.hasNetworkPath)
+                            .accessibilityIdentifier("demoNew_" + channel)
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .accessibilityLabel(Text("channels.actions"))
+                }
+                .accessibilityIdentifier("channelActions")
             }
         }
     }

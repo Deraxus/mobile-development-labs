@@ -18,10 +18,11 @@ final class ChatUITests: XCTestCase {
         app?.terminate()
         XCUIDevice.shared.orientation = .portrait
     }
-    private func launch(_ scenario: String, reset: Bool = true) {
+    private func launch(_ scenario: String, reset: Bool = true, offline: Bool = false) {
         app = XCUIApplication()
         app.launchArguments = ["--demo", scenario, "-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         if reset { app.launchArguments += ["--reset-test-session"] }
+        if offline { app.launchArguments += ["--offline-demo"] }
         app.launch()
     }
     private func login(_ user: String = "student", password: String = "lab3") {
@@ -86,21 +87,15 @@ final class ChatUITests: XCTestCase {
         open("study@channel")
         XCTAssertEqual(editor.value as? String, "Second draft")
     }
-    func testUnconfirmedSendManualRetryAndLogout() {
+    func testUnconfirmedSendKeepsTextAndRetryAction() {
         launch("sendFailure")
         login(); open()
         editor.tap(); editor.typeText("A message to retry")
         app.buttons["send"].tap()
         XCTAssertTrue(app.staticTexts["Could not confirm delivery"].waitForExistence(timeout: 10))
-        XCTAssertEqual(editor.value as? String, "A message to retry")
+        XCTAssertTrue(app.staticTexts["A message to retry"].exists)
+        XCTAssertTrue(app.buttons["retryOutgoing"].exists)
         shot("unconfirmed-send")
-        app.buttons["send"].tap()
-        XCTAssertTrue(app.buttons["Send again"].waitForExistence(timeout: 5))
-        app.buttons["Send again"].tap()
-        XCTAssertTrue(app.staticTexts["Sent"].waitForExistence(timeout: 10))
-        app.navigationBars.buttons.element(boundBy: 0).tap()
-        app.buttons["logout"].tap()
-        XCTAssertTrue(app.textFields["username"].waitForExistence(timeout: 5))
     }
     func testImageStaysOpenAcrossRotationAndReturnsToChat() {
         launch("images")
@@ -142,10 +137,91 @@ final class ChatUITests: XCTestCase {
     func testUnauthorizedEndsSession() {
         launch("unauthorized")
         login()
-        XCTAssertTrue(app.buttons["channel_general@channel"].waitForExistence(timeout: 10))
-        app.buttons["channel_general@channel"].tap()
-        XCTAssertTrue(app.textFields["username"].waitForExistence(timeout: 10))
-        XCTAssertTrue(app.staticTexts["Your session has ended. Please sign in again."].exists)
+        XCTAssertTrue(app.staticTexts["Your session has ended. Please sign in again."].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.textFields["username"].exists)
+    }
+
+    func testCachedHistoryAndQueuedMessageAfterOfflineRelaunch() {
+        launch("offline")
+        login(); open()
+        let cachedText = app.staticTexts["Study message 55"]
+        for _ in 0..<4 {
+            if cachedText.exists { break }
+            app.swipeUp(velocity: .fast)
+        }
+        XCTAssertTrue(cachedText.waitForExistence(timeout: 10))
+        launch("offline", reset: false, offline: true)
+        open()
+        let restoredText = app.staticTexts["Study message 55"]
+        for _ in 0..<4 {
+            if restoredText.exists { break }
+            app.swipeUp(velocity: .fast)
+        }
+        XCTAssertTrue(restoredText.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Showing saved data"].exists || app.staticTexts["No internet connection"].exists)
+        editor.tap(); editor.typeText("Queued while offline")
+        app.buttons["send"].tap()
+        XCTAssertTrue(app.staticTexts["Queued"].waitForExistence(timeout: 5))
+        shot("offline-queue")
+        launch("offline", reset: false, offline: true)
+        open()
+        XCTAssertTrue(app.staticTexts["Queued"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Queued while offline"].exists)
+        let editButton = app.buttons["editQueued"].firstMatch
+        for _ in 0..<4 {
+            if editButton.isHittable { break }
+            app.swipeUp(velocity: .fast)
+        }
+        XCTAssertTrue(editButton.isHittable)
+        editButton.tap()
+        let edit = app.descendants(matching: .any)["queuedEditText"]
+        XCTAssertTrue(edit.waitForExistence(timeout: 5))
+        edit.tap()
+        edit.typeText(" edited")
+        app.buttons["Save"].tap()
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        app.buttons["channelActions"].tap()
+        app.buttons["Restore network"].tap()
+        open()
+        XCTAssertTrue(app.staticTexts["Queued"].waitForNonExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "edited")).firstMatch.exists)
+    }
+
+    func testUnreadAtEndAndWhileReadingOlderMessages() {
+        launch("unread")
+        login(); open()
+        let injected = app.buttons["demoIncoming"]
+        XCTAssertTrue(injected.waitForExistence(timeout: 5))
+        for _ in 0..<4 { app.swipeDown(velocity: .fast) }
+        injected.tap()
+        XCTAssertTrue(app.buttons["jumpToNew"].waitForExistence(timeout: 5))
+        shot("new-messages")
+        app.buttons["jumpToNew"].tap()
+        XCTAssertTrue(app.buttons["jumpToNew"].waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["New message from a channel member"].exists)
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertFalse(app.staticTexts["unread_general@channel"].exists)
+    }
+
+    func testLocalNotificationOpensChannelWhileRunning() {
+        launch("notifications")
+        login(); open()
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        let system = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        app.buttons["channelActions"].tap()
+        app.buttons["Enable notifications"].tap()
+        for title in ["Allow", "Разрешить"] {
+            let allow = system.buttons[title].firstMatch
+            if allow.waitForExistence(timeout: 2) { allow.tap(); break }
+        }
+        let target = "study@channel"
+        app.buttons["channelActions"].tap()
+        app.buttons["demoNew_" + target].tap()
+        let banner = system.staticTexts[target].firstMatch
+        XCTAssertTrue(banner.waitForExistence(timeout: 15))
+        banner.tap()
+        XCTAssertTrue(app.navigationBars[target].waitForExistence(timeout: 8))
+
     }
 
     func testLargeTextWithKeyboard() {

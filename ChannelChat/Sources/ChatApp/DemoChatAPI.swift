@@ -5,13 +5,23 @@ import UIKit
 actor DemoChatAPI: ChatAPI {
     let scenario: String
     private var sendCount = 0
+    private var newestID: Int64 = 0
     private var sent: [ServerMessage] = []
     init(scenario: String) { self.scenario = scenario }
     @MainActor static var scenario: String? {
         let args = ProcessInfo.processInfo.arguments
-        guard let index = args.firstIndex(of: "--demo"), args.indices.contains(index + 1) else { return nil }
-        let scenario = args[index + 1]
-        return scenario.range(of: #"^[A-Za-z0-9_-]+$"#, options: .regularExpression) == nil ? nil : scenario
+        let key = "chat.demo.scenario"
+        if let index = args.firstIndex(of: "--demo"), args.indices.contains(index + 1) {
+            let scenario = args[index + 1]
+            guard scenario.range(of: #"^[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil else { return nil }
+            UserDefaults.standard.set(scenario, forKey: key)
+            return scenario
+        }
+        if args.contains("--server") {
+            UserDefaults.standard.removeObject(forKey: key)
+            return nil
+        }
+        return UserDefaults.standard.string(forKey: key)
     }
     func login(username: String, password: String) async throws -> ChatSession {
         try await Task.sleep(for: .milliseconds(150))
@@ -39,14 +49,27 @@ actor DemoChatAPI: ChatAPI {
         let result = all.filter { older ? (Int($0.id) ?? 0) < bound : (Int($0.id) ?? 0) > bound }
         return Array(older ? result.reversed().prefix(20) : result.prefix(20))
     }
+    func addMessage(channel: String, excluding username: String) {
+        let now = Date().timeIntervalSince1970 * 1000
+        let sender = username == "student" ? "classmate" : "student"
+        sent.append(ServerMessage(id: nextID(at: now), from: sender, to: channel,
+                                  data: .text(String(localized: "demo.new")), time: now))
+    }
+
     func send(text: String, channel: String, session: ChatSession) async throws -> String {
         sendCount += 1
         try await Task.sleep(for: .milliseconds(600))
         if scenario == "sendFailure" && sendCount == 1 { throw ChatFailure.connection }
-        let id = String(1000 + sendCount)
-        sent.append(ServerMessage(id: id, from: session.username, to: channel, data: .text(text), time: Date().timeIntervalSince1970 * 1000))
+        let now = Date().timeIntervalSince1970 * 1000
+        let id = nextID(at: now)
+        sent.append(ServerMessage(id: id, from: session.username, to: channel, data: .text(text), time: now))
         return id
     }
+    private func nextID(at time: Double) -> String {
+        newestID = max(Int64(time), newestID + 1)
+        return String(newestID)
+    }
+
     func image(path: String, full: Bool, session: ChatSession) async throws -> Data {
         if scenario == "imageError" { throw ChatFailure.connection }
         return await MainActor.run {

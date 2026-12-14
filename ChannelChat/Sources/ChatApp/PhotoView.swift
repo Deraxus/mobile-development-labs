@@ -11,18 +11,18 @@ struct ChatImage: View {
             case .loaded(let data):
                 if let image = UIImage(data: data) {
                     Image(uiImage: image).resizable().scaledToFit()
-                } else { failure }
-            case .failed: failure
+                } else { failure(.invalidResponse) }
+            case .failed(let reason): failure(reason)
             default: ProgressView("image.loading").padding(24)
             }
         }
-        .onAppear { model.loadImage(path: path, full: full) }
+        .task(id: model.hasNetworkPath) { model.loadImage(path: path, full: full, retry: model.hasNetworkPath) }
     }
 
-    private var failure: some View {
+    private func failure(_ reason: ChatFailure) -> some View {
         VStack(spacing: 12) {
             Image(systemName: "photo.badge.exclamationmark").font(.largeTitle)
-            Text("image.error")
+            Text(full && (reason == .offline || reason == .connection) ? "image.needsInternet" : "image.error")
             Button("retry") { model.loadImage(path: path, full: full, retry: true) }
                 .buttonStyle(.bordered)
         }
