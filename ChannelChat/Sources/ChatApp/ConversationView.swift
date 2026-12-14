@@ -5,6 +5,7 @@ struct ConversationView: View {
     @Bindable var chat: ChannelState
     let wide: Bool
     @State private var queuedByUser: UUID?
+    @FocusState private var editorFocused: Bool
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.demoControls) private var demoControls
 
@@ -154,7 +155,13 @@ struct ConversationView: View {
                     .lineLimit(1...(dynamicTypeSize.isAccessibilitySize ? 3 : 6)).padding(12)
                     .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
                     .accessibilityIdentifier("draft")
-                Button { queuedByUser = model.sendDraft(channel: chat.name) } label: {
+                    .focused($editorFocused)
+                Button {
+                    if let id = model.sendDraft(channel: chat.name) {
+                        editorFocused = false
+                        queuedByUser = id
+                    }
+                } label: {
                     Image(systemName: model.online ? "arrow.up" : "tray.and.arrow.down")
                         .font(.title3.bold()).padding(13)
                         .foregroundStyle(.white).background(.indigo, in: Circle())
@@ -173,6 +180,7 @@ private struct MessageBubble: View {
     let channel: String
     let row: ChatRow
     @State private var editing = false
+    @State private var retrying = false
     @State private var editedText = ""
 
     var body: some View {
@@ -239,9 +247,17 @@ private struct MessageBubble: View {
                 }
             }
         } else {
-            Button("send.retry") { model.requestRetry(channel: channel, id: id) }
+            Button("send.retry") { retrying = true }
                 .buttonStyle(.bordered)
                 .accessibilityIdentifier("retryOutgoing")
+                .alert("send.retry.title", isPresented: $retrying) {
+                    Button("send.retry.confirm") {
+                        model.confirmRetry(RetryRequest(channel: channel, outgoingID: id))
+                    }
+                    Button("cancel", role: .cancel) {}
+                } message: {
+                    Text("send.retry.warning")
+                }
         }
         Button(delivery == .queued ? "queue.cancel" : "queue.remove", role: .destructive) {
             model.removeOutgoing(channel: channel, id: id)

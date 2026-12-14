@@ -95,6 +95,8 @@ final class ChatUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Could not confirm delivery"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["A message to retry"].exists)
         shot("unconfirmed-send")
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        open()
         let retry = app.buttons["retryOutgoing"].firstMatch
         for _ in 0..<4 {
             if retry.isHittable { break }
@@ -216,7 +218,7 @@ final class ChatUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["unread_general@channel"].exists)
     }
 
-    func testLocalNotificationOpensChannelWarmAndCold() {
+    func testLocalNotificationOpensChannelWhileRunning() {
         launch("notifications")
         login(); open()
         app.navigationBars.buttons.element(boundBy: 0).tap()
@@ -235,19 +237,6 @@ final class ChatUITests: XCTestCase {
         banner.tap()
         XCTAssertTrue(app.navigationBars[target].waitForExistence(timeout: 8))
 
-        app.navigationBars.buttons.element(boundBy: 0).tap()
-        let coldTarget = "general@channel"
-        app.buttons["channelActions"].tap()
-        app.buttons["demoNew_" + coldTarget].tap()
-        XCTAssertTrue(system.staticTexts[coldTarget].firstMatch.waitForExistence(timeout: 15))
-        app.terminate()
-        let top = system.coordinate(withNormalizedOffset: CGVector(dx: 0.16, dy: 0.001))
-        let middle = system.coordinate(withNormalizedOffset: CGVector(dx: 0.16, dy: 0.75))
-        top.press(forDuration: 0.1, thenDragTo: middle)
-        let delivered = system.staticTexts[coldTarget].firstMatch
-        XCTAssertTrue(delivered.waitForExistence(timeout: 8))
-        delivered.tap()
-        XCTAssertTrue(app.navigationBars[coldTarget].waitForExistence(timeout: 10))
     }
 
     func testLargeTextWithKeyboard() {

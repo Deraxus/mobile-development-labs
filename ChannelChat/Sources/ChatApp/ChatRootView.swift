@@ -41,14 +41,7 @@ struct ChatRootView: View {
         .fullScreenCover(item: $model.photo) { selection in
             PhotoView(model: model, selection: selection)
         }
-        .alert("send.retry.title", isPresented: Binding(get: { model.retryRequest != nil },
-                                                       set: { if !$0 { model.retryRequest = nil } }),
-               presenting: model.retryRequest) { request in
-            Button("send.retry.confirm") { model.confirmRetry(request) }
-            Button("cancel", role: .cancel) { model.retryRequest = nil }
-        } message: { _ in
-            Text("send.retry.warning")
-        }
+
     }
 }
 
